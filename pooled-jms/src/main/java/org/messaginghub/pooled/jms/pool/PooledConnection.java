@@ -140,6 +140,10 @@ public class PooledConnection implements ExceptionListener {
         );
     }
 
+    public boolean isHasExpired() {
+        return hasExpired;
+    }
+
     // useful when external failure needs to force expiration
     public void setHasExpired(boolean val) {
         hasExpired = val;
