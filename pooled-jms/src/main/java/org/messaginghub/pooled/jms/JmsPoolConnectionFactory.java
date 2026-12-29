@@ -18,8 +18,11 @@ package org.messaginghub.pooled.jms;
 
 import java.beans.ExceptionListener;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.NoSuchElementException;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -187,7 +190,28 @@ public class JmsPoolConnectionFactory implements ConnectionFactory, QueueConnect
                     public void passivateObject(PooledConnectionKey connectionKey, PooledObject<PooledConnection> pooledObject) throws Exception {
                     }
 
-                }, poolConfig);
+                }, poolConfig) {
+
+                @Override
+                public PooledConnection borrowObject(PooledConnectionKey key) throws Exception {
+                    long connectionCheckInterval = getDurationBetweenEvictionRuns().toNanos();
+                    // if no expiry checker active assume to immediately get a non expired connection
+                    long deadline = System.nanoTime() + (connectionCheckInterval > 0 ? connectionCheckInterval * 2 : 0);
+                    while (true) {
+                        PooledConnection connection = super.borrowObject(key);
+                        if (connection.isHasExpired()) {
+                            super.returnObject(key, connection);
+                            if (System.nanoTime() > deadline) {
+                                throw new TimeoutException();
+                            }
+                            // Sleep a short amount to prevent a tight CPU-burning loop
+                            TimeUnit.MILLISECONDS.sleep(10);
+                        } else {
+                            return connection;
+                        }
+                    }
+                }
+            };
 
             // Set max idle (not max active) since our connections always idle in the pool.
             this.connectionsPool.setMaxIdlePerKey(DEFAULT_MAX_CONNECTIONS);
@@ -513,6 +537,33 @@ public class JmsPoolConnectionFactory implements ConnectionFactory, QueueConnect
      */
     public void setConnectionIdleTimeout(int connectionIdleTimeout) {
         this.connectionIdleTimeout = connectionIdleTimeout;
+    }
+
+    /**
+     * @return the connection time to live value in (milliseconds).
+     */
+    public long getConnectionTimeToLive() {
+        EvictionPolicy<PooledConnection> evictionPolicy = getConnectionsPool().getEvictionPolicy();
+        if (evictionPolicy instanceof TimeToLiveEvictionPolicy) {
+            return ((TimeToLiveEvictionPolicy) evictionPolicy).timeToLive.toMillis();
+        } else {
+            return -1;
+        }
+    }
+
+    /**
+     * Sets a special EvictionPolicy which checks if Connections has reached the end of time to live
+     * to set them expired.
+     * <p>
+     * Needs connectionCheckInterval to be set to work!
+     * <p>
+     * @param connectionTimeToLive
+     *      The time to live a pooled Connection can have before it is eligible for removal.
+     *
+     * @see #setConnectionCheckInterval(long)
+     */
+    public void setConnectionTimeToLive(long connectionTimeToLive) {
+        getConnectionsPool().setEvictionPolicy(new TimeToLiveEvictionPolicy(Duration.ofMillis(connectionTimeToLive)));
     }
 
     /**
@@ -874,6 +925,28 @@ public class JmsPoolConnectionFactory implements ConnectionFactory, QueueConnect
         return newPooledConnectionWrapper(connection);
     }
 
+    private static class TimeToLiveEvictionPolicy implements EvictionPolicy<PooledConnection> {
+
+        private final Duration timeToLive;
+
+        public TimeToLiveEvictionPolicy(Duration timeToLive) {
+            this.timeToLive = timeToLive;
+        }
+
+        @Override
+        public boolean evict(EvictionConfig config, PooledObject<PooledConnection> underTest, int idleCount) {
+            Duration age = Duration.between(underTest.getCreateInstant(), Instant.now());
+            if (age.compareTo(this.timeToLive) > 0) {
+                underTest.getObject().setHasExpired(true);
+            }
+            return false;
+        }
+
+        public Duration getTimeToLive() {
+            return timeToLive;
+        }
+    }
+
     //----- JNDI Operations --------------------------------------------------//
 
     /**
@@ -889,6 +962,7 @@ public class JmsPoolConnectionFactory implements ConnectionFactory, QueueConnect
         props.setProperty("maxSessionsPerConnection", Integer.toString(getMaxSessionsPerConnection()));
         props.setProperty("maxConnections", Integer.toString(getMaxConnections()));
         props.setProperty("connectionIdleTimeout", Integer.toString(getConnectionIdleTimeout()));
+        props.setProperty("connectionTimeToLive", Long.toString(getConnectionTimeToLive()));
         props.setProperty("connectionCheckInterval", Long.toString(getConnectionCheckInterval()));
         props.setProperty("useAnonymousProducers", Boolean.toString(isUseAnonymousProducers()));
         props.setProperty("blockIfSessionPoolIsFull", Boolean.toString(isBlockIfSessionPoolIsFull()));
